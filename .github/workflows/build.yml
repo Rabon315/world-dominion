@@ -53,8 +53,22 @@ jobs:
           }
           EOF
       - run: npx cap sync android
-      - run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+      - name: Harden manifest (release)
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's|<application|<application android:allowBackup="false" android:usesCleartextTraffic="false" android:debuggable="false"|' $M
+          sed -i 's|<manifest |<manifest xmlns:tools="http://schemas.android.com/tools" |' $M
+          grep -q 'android.permission.DUMP' $M || sed -i 's|</manifest>|<uses-permission android:name="android.permission.DUMP" tools:node="remove"/></manifest>|' $M
+      - run: cd android && chmod +x gradlew && ./gradlew assembleDebug assembleRelease
+      - name: Sign release (only if keystore secret exists)
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          if [ -n "$KS_B64" ]; then echo "$KS_B64" | base64 -d > ks.jks; BT=$(ls $ANDROID_HOME/build-tools | tail -1); $ANDROID_HOME/build-tools/$BT/apksigner sign --ks ks.jks --ks-pass pass:$KS_PASS --out android/app/build/outputs/apk/release/app-release-signed.apk android/app/build/outputs/apk/release/app-release-unsigned.apk; else echo "No keystore secret: release stays unsigned"; fi
       - uses: actions/upload-artifact@v4
         with:
           name: WorldDominion-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/release/*.apk
