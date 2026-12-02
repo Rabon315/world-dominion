@@ -1,31 +1,148 @@
+
 name: Build APK
+
 on:
   push:
   workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: 20
-      - uses: actions/setup-java@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
-      - run: npm install
-      - run: npm test
-      - run: npx cap add android
-      - name: Fullscreen and display cutout (styles.xml)
+          java-version: '17'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Run tests
+        run: npm test
+
+      - name: Generate Android project
+        run: npx cap add android
+
+      - name: Validate and configure Android Manifest
+        shell: bash
         run: |
-          F=android/app/src/main/res/values/styles.xml
-          sed -i 's|<style name="AppTheme.NoActionBar"[^>]*>|&<item name="android:windowFullscreen">true</item><item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>|' $F
-          grep -q windowFullscreen $F && echo "styles.xml patched" || echo "WARNING: styles.xml not patched"
-      - name: Immersive mode (MainActivity)
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          path = Path("android/app/src/main/AndroidManifest.xml")
+
+          if not path.exists():
+              raise SystemExit("ERROR: AndroidManifest.xml was not generated")
+
+          android = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", android)
+
+          try:
+              tree = ET.parse(path)
+          except ET.ParseError as e:
+              raise SystemExit(f"Invalid Manifest XML: {e}")
+
+          root = tree.getroot()
+          app = root.find("application")
+
+          if app is None:
+              raise SystemExit("ERROR: application tag missing")
+
+          app.set(f"{{{android}}}allowBackup", "false")
+          app.set(f"{{{android}}}usesCleartextTraffic", "false")
+
+          tree.write(
+              path,
+              encoding="utf-8",
+              xml_declaration=True
+          )
+
+          ET.parse(path)
+          print("Manifest successfully validated and configured")
+          PY
+
+      - name: Configure fullscreen theme
+        shell: bash
         run: |
-          cat > android/app/src/main/java/com/worlddominion/game/MainActivity.java <<'EOF'
-          package com.worlddominion.game;
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          path = Path("android/app/src/main/res/values/styles.xml")
+
+          if not path.exists():
+              print("Styles file not found; skipping fullscreen configuration")
+              raise SystemExit(0)
+
+          ET.register_namespace(
+              "android",
+              "http://schemas.android.com/apk/res/android"
+          )
+
+          tree = ET.parse(path)
+          root = tree.getroot()
+
+          style = next(
+              (s for s in root.findall("style")
+               if s.get("name") == "AppTheme.NoActionBar"),
+              None
+          )
+
+          if style is None:
+              print("NoActionBar style not found; skipping")
+              raise SystemExit(0)
+
+          values = {
+              "windowFullscreen": "true",
+              "windowLayoutInDisplayCutoutMode": "shortEdges"
+          }
+
+          for name, value in values.items():
+              item = next(
+                  (i for i in style.findall("item")
+                   if i.get("name") == name),
+                  None
+              )
+              if item is None:
+                  item = ET.SubElement(style, "item", {"name": name})
+              item.text = value
+
+          tree.write(path, encoding="utf-8", xml_declaration=True)
+          print("Fullscreen configured")
+          PY
+
+      - name: Configure MainActivity
+        shell: bash
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+
+          PACKAGE=$(python3 -c '
+          import xml.etree.ElementTree as ET
+          root = ET.parse("'"$MANIFEST"'").getroot()
+          print(root.get("package", "com.worlddominion.game"))
+          ')
+
+          PACKAGE=${PACKAGE:-com.worlddominion.game}
+          JAVA_DIR="android/app/src/main/java/$(echo "$PACKAGE" | tr '.' '/')"
+
+          mkdir -p "$JAVA_DIR"
+
+          cat > "$JAVA_DIR/MainActivity.java" <<JAVA
+          package $PACKAGE;
 
           import android.os.Bundle;
           import androidx.core.view.WindowCompat;
@@ -34,41 +151,104 @@ jobs:
           import com.getcapacitor.BridgeActivity;
 
           public class MainActivity extends BridgeActivity {
-            @Override
-            public void onCreate(Bundle savedInstanceState) {
-              super.onCreate(savedInstanceState);
-              hideBars();
-            }
-            @Override
-            public void onWindowFocusChanged(boolean hasFocus) {
-              super.onWindowFocusChanged(hasFocus);
-              if (hasFocus) hideBars();
-            }
-            private void hideBars() {
-              WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
-              WindowInsetsControllerCompat c = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
-              c.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-              c.hide(WindowInsetsCompat.Type.systemBars());
-            }
+
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  hideSystemBars();
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) {
+                      hideSystemBars();
+                  }
+              }
+
+              private void hideSystemBars() {
+                  WindowCompat.setDecorFitsSystemWindows(
+                      getWindow(), false
+                  );
+
+                  WindowInsetsControllerCompat controller =
+                      WindowCompat.getInsetsController(
+                          getWindow(),
+                          getWindow().getDecorView()
+                      );
+
+                  if (controller != null) {
+                      controller.setSystemBarsBehavior(
+                          WindowInsetsControllerCompat
+                          .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                      );
+
+                      controller.hide(
+                          WindowInsetsCompat.Type.systemBars()
+                      );
+                  }
+              }
           }
-          EOF
-      - run: npx cap sync android
-      - name: Harden manifest (release)
+          JAVA
+
+      - name: Sync Android project
+        run: npx cap sync android
+
+      - name: Validate Android Manifest
         run: |
-          M=android/app/src/main/AndroidManifest.xml
-          sed -i 's|<application|<application android:allowBackup="false" android:usesCleartextTraffic="false" android:debuggable="false"|' $M
-          sed -i 's|<manifest |<manifest xmlns:tools="http://schemas.android.com/tools" |' $M
-          grep -q 'android.permission.DUMP' $M || sed -i 's|</manifest>|<uses-permission android:name="android.permission.DUMP" tools:node="remove"/></manifest>|' $M
-      - run: cd android && chmod +x gradlew && ./gradlew assembleDebug assembleRelease
-      - name: Sign release (only if keystore secret exists)
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          path = "android/app/src/main/AndroidManifest.xml"
+          ET.parse(path)
+
+          print("Android Manifest XML is valid")
+          PY
+
+      - name: Build Debug and Release
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon clean assembleDebug assembleRelease
+
+      - name: Sign Release APK
+        if: ${{ secrets.KEYSTORE_B64 != '' }}
         env:
-          KS_B64: ${{ secrets.KEYSTORE_B64 }}
-          KS_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASS }}
+        shell: bash
         run: |
-          if [ -n "$KS_B64" ]; then echo "$KS_B64" | base64 -d > ks.jks; BT=$(ls $ANDROID_HOME/build-tools | tail -1); $ANDROID_HOME/build-tools/$BT/apksigner sign --ks ks.jks --ks-pass pass:$KS_PASS --out android/app/build/outputs/apk/release/app-release-signed.apk android/app/build/outputs/apk/release/app-release-unsigned.apk; else echo "No keystore secret: release stays unsigned"; fi
-      - uses: actions/upload-artifact@v4
+          set -euo pipefail
+
+          APK_DIR="android/app/build/outputs/apk/release"
+          UNSIGNED="$APK_DIR/app-release-unsigned.apk"
+
+          test -f "$UNSIGNED"
+
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > android/release-keystore.jks
+
+          BUILD_TOOLS=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)
+          APKSIGNER="$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner"
+
+          "$APKSIGNER" sign \
+            --ks android/release-keystore.jks \
+            --ks-pass "pass:$KEYSTORE_PASS" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out "$APK_DIR/app-release-signed.apk" \
+            "$UNSIGNED"
+
+          "$APKSIGNER" verify "$APK_DIR/app-release-signed.apk"
+
+          rm -f android/release-keystore.jks
+
+      - name: Upload APK files
+        uses: actions/upload-artifact@v4
         with:
           name: WorldDominion-APK
+          if-no-files-found: error
           path: |
             android/app/build/outputs/apk/debug/app-debug.apk
             android/app/build/outputs/apk/release/*.apk
